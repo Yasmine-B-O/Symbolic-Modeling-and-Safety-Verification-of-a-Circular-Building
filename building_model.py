@@ -17,7 +17,7 @@ def f_exact(t_current, t_left, t_right, c):
     t_current, t_left, t_right : températures * 2000
     c : commande (0, 1, ou 2) représentant (0.0, 0.3, 0.6)
     """
-    # c * 600 correspond à la vraie commande (ex: 0.3) multipliée par 2000.
+    
     num = ALPHA_2000 * (t_left + t_right - 2 * t_current)
     num += BETA_2000 * (TE_2000 - t_current)
     num += GAMMA_U_2000 *c * (TH_2000 - t_current)
@@ -44,10 +44,7 @@ def f_vectorized(T, C):
     return T_next
 
 def check_monotonicity():
-    """
-    Vérifie que le système est monotone.
-    Pour que f soit monotone, toutes les dérivées partielles doivent être >= 0.
-    """
+   
     # Dérivée par rapport à T_left et T_right : ALPHA_2000 > 0 (OK)
     # Dérivée par rapport à T_current : 
     # d(num)/dT = -2*ALPHA - BETA - GAMMA*c*600
