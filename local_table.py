@@ -8,14 +8,19 @@ LOW0, W = 17 * SCALE, SCALE // 2         # 34000, 1000 : cell k = [LOW0 + W k, L
 
 def build_local_table():
     """-> table (10,10,10,3,2) int8 [ilo, ihi], safe (10,10,10,3) bool, T_abs (seconds)."""
+
     t0 = time.perf_counter()
+
     a, b, c, u = (v.astype(np.int64) for v in np.meshgrid(*(np.arange(n) for n in (ND, ND, ND, NU)), indexing="ij"))
     # f is non-decreasing in every variable -> lower corner gives the lower bound, upper corner the upper bound.
     # f_exact(current, left, right, command): left = k_{i-1} (axis a), current = k_i (axis b), right = k_{i+1} (axis c)
+
     lo = f_exact(LOW0 + W * b,       LOW0 + W * a,       LOW0 + W * c,       u)
     hi = f_exact(LOW0 + W * (b + 1), LOW0 + W * (a + 1), LOW0 + W * (c + 1), u)
+
     # corners are multiples of 1000, so floor division inside f_exact must be exact (no rounding hidden):
     num_lo = 900 * (W * (a + c - 2 * b)) + 90 * (-2000 - (LOW0 + W * b)) + 54 * u * (100000 - (LOW0 + W * b))
+
     assert not (num_lo % SCALE).any(), "inexact division at a lower corner"
     d_lo, d_hi = lo - LOW0, hi - LOW0
     ilo = d_lo // W - (d_lo % W == 0)      # lower bound exactly on a border -> include the cell below
