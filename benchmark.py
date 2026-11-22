@@ -10,7 +10,7 @@ import psutil # Requis : pip install psutil
 
 # Configuration
 METHODS = ["monolithic"] # Vous pourrez ajouter "streaming" plus tard
-N_VALUES = [3, 4, 5, 6, 7, 8]
+N_VALUES = [3, 4, 5, 6, 7, 8,9,10]
 CSV_FILE = "results.csv"
 
 def run_single_benchmark(N, method):
