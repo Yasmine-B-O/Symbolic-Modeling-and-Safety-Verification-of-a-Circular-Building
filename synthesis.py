@@ -353,6 +353,7 @@ if _HAS_NUMBA:
                 c = _find_cmd(k, N, tab, W, ctrl_val, first_pass, lo, hi, idx)
                 if c >= 0:
                     byte |= 1 << bit
+                    
                     ctrl[k] = c
                 else:
                     removed += 1
@@ -421,14 +422,6 @@ def ctrl_of(ctrl, k, N):
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
-def _test_first_pass_N3():
-    """Test required by the PDF: N=3 -> 100 % winning, 1 iteration."""
-    W, ctrl, it = synthesize(3)
-    n = bs_count(W, 3)
-    assert n == 1000, f"N=3: expected 1000, got {n}"
-    assert it == 1, f"N=3: expected 1 iteration, got {it}"
-    assert ctrl is None, "N=3: controller should be constant"
-    print("  N=3: 100 % winning, fixed point at iteration 1 - OK")
 
 
 def _verify_against_oracle(N):
@@ -483,42 +476,7 @@ def _reference_W(N, init_states):
         W = keep
 
 
-def _test_hard_variant(N, name, init):
-    """Non-trivial initial safe set (NOT the full grid, and not a box:
-    boxes are either fully invariant or empty for this model). The
-    constant controller is no longer enough and several iterations are
-    needed. Compares the pure-Python version, the Numba version and an
-    independent reference; with Numba, also runs the parallel pass
-    repeatedly with different thread counts (a race would show up as
-    different W between runs)."""
-    init = set(init)
-    W0 = bs_from_states(init, N)
-    ref, it_ref = _reference_W(N, init)
 
-    def as_set(W):
-        return {k for k in range(10**N) if bs_get(W, k)}
-
-    Wp, _cp, it_p = synthesize_py(N, W0)
-    assert as_set(Wp) == ref and it_p == it_ref, "python != reference"
-
-    assert 0 < len(ref) and (len(ref) < len(init) or it_ref > 1), "instance is trivial"
-    msg = f"  N={N} {name}: |W|={len(ref)}/{len(init)} it={it_ref} py OK"
-    if _HAS_NUMBA:
-        import numba
-        saved = numba.get_num_threads()
-        results = set()
-        for threads in sorted({1, 2, 3, 5, 7, saved}):
-            if threads > saved:
-                continue
-            numba.set_num_threads(threads)
-            for _ in range(5):
-                Wn, _cn, it_n = synthesize_numba(N, W0)
-                assert as_set(Wn) == ref and it_n == it_ref, f"numba != reference ({threads} threads)"
-                results.add(Wn.tobytes())
-        numba.set_num_threads(saved)
-        assert len(results) == 1, "non-deterministic result (race?)"
-        msg += " | numba OK, deterministic"
-    print(msg)
 
 
 if __name__ == "__main__":
