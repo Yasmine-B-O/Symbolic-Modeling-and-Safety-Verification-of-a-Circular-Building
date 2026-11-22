@@ -21,6 +21,35 @@ Optimisations
   (e) contrôleur constant détecté → non stocké.
   (f) parallélisme Numba (prange) pour N >= 4.
 
+""""""
+synthesis.py - Task 3: monolithic synthesis and controller construction.
+
+References in article S7467:
+  - Section 2.1 : Algorithm 1 (largest safe set W).
+  - Section 1.2 : static symbolic controller sigma = h(xi), concretisation
+    u = p(h(q(x))).
+  - Theorem 1   : if the symbolic controller keeps xi in W, the concretised
+    controller keeps x in the union of the cells of W.
+
+Local table (local_table.py) and successors_box (successors.py) are already
+validated against the oracle (Task 2): we only READ the table here.
+
+Fixes compared with the previous version
+  (1) RACE CONDITION: the parallel loop is now over BYTES of the bitset
+      (8 states each). A byte is built in a private variable and written
+      once, so two threads never write the same byte.
+  (2) No more global Python lists inside @njit functions (POW10 / POW3):
+      recent Numba versions refuse to compile them. Powers are computed
+      incrementally inside the kernels.
+  (3) LAZY ctrl: the controller array is allocated only if the constant
+      controller u=0.3 fails somewhere. Before: 2 bytes x 10^N allocated
+      and thrown away (200 MB at N=8). uint32 is used when it is needed
+      (uint16 overflowed for N >= 11 since 3^11 > 65535).
+  (4) Optional W_init: lets us run the SAME code on harder instances
+      (smaller safe set) where several iterations are needed, so the
+      general path is actually tested.
+  (5) Scratch buffers (lo, hi, idx) are allocated once per byte, not once
+      per candidate command.
 """
 
 import time
@@ -30,26 +59,20 @@ from local_table import build_local_table, flatten
 from successors import successors_box
 from conventions import ND, NU
 
-# ---------------------------------------------------------------------------
-# Constantes
-# ---------------------------------------------------------------------------
-POW10 = [10**i for i in range(20)]
-POW3 = [3**i for i in range(20)]
 
-
+# ---------------------------------------------------------------------------
+# Small helpers
+# ---------------------------------------------------------------------------
 def bitset_size(N):
-    """Nombre d'octets pour 10**N bits."""
+    """Number of bytes for 10**N bits."""
     return (10**N + 7) // 8
 
 
 def ctrl_const(N):
-    """Commande constante u=0.3 partout : tous les chiffres base 3 = 1."""
+    """Constant command u=0.3 everywhere: all base-3 digits equal 1."""
     return (3**N - 1) // 2
 
 
-# ---------------------------------------------------------------------------
-# Bitset helpers
-# ---------------------------------------------------------------------------
 def bs_get(W, k):
     return (W[k >> 3] >> (k & 7)) & 1
 
@@ -59,7 +82,7 @@ def bs_set(W, k):
 
 
 def bs_all_ones(N):
-    """W = S = [0, 10**N - 1]."""
+    """W = S = [0, 10**N - 1] (padding bits of the last byte stay 0)."""
     W = np.full(bitset_size(N), 0xFF, dtype=np.uint8)
     rem = (10**N) & 7
     if rem:
@@ -68,7 +91,7 @@ def bs_all_ones(N):
 
 
 def bs_count(W, N):
-    """Nombre de bits à 1 parmi les 10**N premiers."""
+    """Number of 1 bits among the first 10**N."""
     total = 10**N
     full = total >> 3
     rem = total & 7
@@ -78,8 +101,23 @@ def bs_count(W, N):
     return c
 
 
+def bs_from_states(states, N):
+    """Build a bitset from an iterable of state integers."""
+    W = np.zeros(bitset_size(N), dtype=np.uint8)
+    for k in states:
+        bs_set(W, k)
+    return W
+
+
+def box_states(N, cell_lo, cell_hi):
+    """All states whose every room is in cells [cell_lo, cell_hi]."""
+    import itertools
+    for digits in itertools.product(range(cell_lo, cell_hi + 1), repeat=N):
+        yield sum(d * 10**i for i, d in enumerate(digits))
+
+
 # ---------------------------------------------------------------------------
-# Table locale (chargée une seule fois par processus)
+# Local table (loaded once per process)
 # ---------------------------------------------------------------------------
 _TAB = None
 
@@ -93,26 +131,26 @@ def _get_table():
 
 
 # ---------------------------------------------------------------------------
-# Version Python pure (fallback lisible, pour N ≤ 5 et validation)
+# Pure Python version (readable fallback, N <= 5, and test reference)
 # ---------------------------------------------------------------------------
 def _succ_in_W_py(k, c, N, tab, W, lo, hi, first_pass):
-    """
-    Retourne True ssi la boîte successeur de (k, c) est incluse dans W.
+    """True iff the successor box of (k, c) is included in W.
 
-    first_pass=True : W = S, donc "⊆ W" ⟺ "⊆ [0,9]^N" ⟺ successeurs_box
-    retourne 1 (flag safe de la table). Pas d'énumération.
-    first_pass=False : énumération odomètre de la boîte ∏ [lo_i, hi_i].
+    first_pass=True : W = S, so "inside W" == "inside [0,9]^N", which is
+    exactly what successors_box returns (no enumeration needed).
+    first_pass=False: odometer enumeration of the box prod [lo_i, hi_i].
     """
     if not successors_box(k, c, N, tab, lo, hi):
         return False
     if first_pass:
         return True
-    # énumération odomètre
     idx = lo.copy()
     while True:
         cell = 0
+        p = 1
         for i in range(N):
-            cell += idx[i] * POW10[i]
+            cell += int(idx[i]) * p
+            p *= 10
         if not bs_get(W, cell):
             return False
         j = 0
@@ -127,34 +165,44 @@ def _succ_in_W_py(k, c, N, tab, W, lo, hi, first_pass):
 
 
 def _candidates_py(N, ctrl_val):
-    """Générateur : u=0.3 partout d'abord, puis une pièce à la fois à 0/2,
-    puis fallback exhaustif."""
+    """u=0.3 everywhere, then one room at a time at 0 / 0.6, then all."""
     yield ctrl_val
+    p3 = 1
     for i in range(N):
         for v in (0, 2):
-            yield ctrl_val + (v - 1) * POW3[i]
+            yield ctrl_val + (v - 1) * p3
+        p3 *= 3
     for c in range(3**N):
         if c != ctrl_val:
             yield c
 
 
-def synthesize_py(N):
-    """Version Python pure, fallback (N ≤ 5)."""
+def synthesize_py(N, W_init=None):
+    """Pure Python version. Returns (W, ctrl or None, iterations)."""
     tab = _get_table()
-    W = bs_all_ones(N)
-    W_new = np.zeros_like(W)
-    ctrl = np.zeros(10**N, dtype=np.uint16)
     ctrl_val = ctrl_const(N)
     lo = np.zeros(N, dtype=np.int64)
     hi = np.zeros(N, dtype=np.int64)
+    total = 10**N
 
-    first_pass = True
+    # Fast path (only for the standard problem W_init = S): if the
+    # constant controller works everywhere, we are done at iteration 1
+    # with NO controller array.
+    if W_init is None:
+        if all(successors_box(k, ctrl_val, N, tab, lo, hi) for k in range(total)):
+            return bs_all_ones(N), None, 1
+
+    W = bs_all_ones(N) if W_init is None else W_init.copy()
+    first_pass = W_init is None
+    W_new = np.zeros_like(W)
+    ctrl = np.zeros(total, dtype=np.uint32)
+
     it = 0
     while True:
         it += 1
         W_new[:] = 0
         removed = 0
-        for k in range(10**N):
+        for k in range(total):
             if not bs_get(W, k):
                 continue
             ok = False
@@ -175,7 +223,7 @@ def synthesize_py(N):
 
 
 # ---------------------------------------------------------------------------
-# Version Numba (performante, N ≥ 4)
+# Numba version (fast, N >= 4)
 # ---------------------------------------------------------------------------
 try:
     from numba import njit, prange
@@ -184,20 +232,20 @@ except ImportError:
     _HAS_NUMBA = False
 
 if _HAS_NUMBA:
+
     @njit(cache=True, nogil=True, boundscheck=False)
     def _bs_get_nb(W, k):
         return (W[k >> 3] >> (k & 7)) & 1
 
     @njit(cache=True, nogil=True, boundscheck=False)
-    def _succ_in_W_nb(k, c, N, tab, W, first_pass):
-        """Version Numba : lit la table et teste l'inclusion dans W."""
+    def _succ_in_W_nb(k, c, N, tab, W, first_pass, lo, hi, idx):
+        """Read the table and test inclusion of the successor box in W.
+        lo / hi / idx are scratch buffers of length N given by the caller."""
         k_first = k % 10
         k_prev = k // (10 ** (N - 1))
         k_cur = k_first
         k_rest = k // 10
         c_rest = c
-        lo = np.empty(N, dtype=np.int64)
-        hi = np.empty(N, dtype=np.int64)
         for i in range(N):
             u = c_rest % 3
             c_rest //= 3
@@ -206,9 +254,9 @@ if _HAS_NUMBA:
                 k_rest //= 10
             else:
                 k_next = k_first
-            idx = (((k_prev * 10 + k_cur) * 10 + k_next) * 3 + u) * 2
-            a = tab[idx]
-            b = tab[idx + 1]
+            t = (((k_prev * 10 + k_cur) * 10 + k_next) * 3 + u) * 2
+            a = tab[t]
+            b = tab[t + 1]
             if a < 0 or b > 9:
                 return False
             lo[i] = a
@@ -217,12 +265,15 @@ if _HAS_NUMBA:
             k_cur = k_next
         if first_pass:
             return True
-        # énumération odomètre
-        idx = lo.copy()
+        # odometer enumeration of prod [lo_i, hi_i]
+        for i in range(N):
+            idx[i] = lo[i]
         while True:
             cell = 0
+            p = 1
             for i in range(N):
-                cell += idx[i] * POW10[i]
+                cell += idx[i] * p
+                p *= 10
             if _bs_get_nb(W, cell) == 0:
                 return False
             j = 0
@@ -235,55 +286,96 @@ if _HAS_NUMBA:
             if j == N:
                 return True
 
+    @njit(cache=True, nogil=True, boundscheck=False)
+    def _find_cmd(k, N, tab, W, ctrl_val, first_pass, lo, hi, idx):
+        """Return a safe command for state k, or -1 if there is none."""
+        # 1) u=0.3 in every room
+        if _succ_in_W_nb(k, ctrl_val, N, tab, W, first_pass, lo, hi, idx):
+            return ctrl_val
+        # 2) one room at a time at 0 or 0.6
+        p3 = 1
+        for i in range(N):
+            for v in (0, 2):
+                c = ctrl_val + (v - 1) * p3
+                if _succ_in_W_nb(k, c, N, tab, W, first_pass, lo, hi, idx):
+                    return c
+            p3 *= 3
+        # 3) exhaustive fallback
+        for c in range(3 ** N):
+            if c != ctrl_val:
+                if _succ_in_W_nb(k, c, N, tab, W, first_pass, lo, hi, idx):
+                    return c
+        return -1
+
+    @njit(cache=True, nogil=True, boundscheck=False, parallel=True)
+    def _const_check_nb(N, tab, ctrl_val, dummyW):
+        """Number of states where the constant command is NOT safe
+        (standard problem: W = S, so no bitset is needed)."""
+        total = 10 ** N
+        nbytes = (total + 7) >> 3
+        bad = 0
+        for b in prange(nbytes):
+            lo = np.empty(N, dtype=np.int64)
+            hi = np.empty(N, dtype=np.int64)
+            idx = np.empty(N, dtype=np.int64)
+            for bit in range(8):
+                k = b * 8 + bit
+                if k >= total:
+                    break
+                if not _succ_in_W_nb(k, ctrl_val, N, tab, dummyW, True, lo, hi, idx):
+                    bad += 1
+        return bad
+
     @njit(cache=True, nogil=True, boundscheck=False, parallel=True)
     def _synth_pass_nb(W, W_new, ctrl, N, tab, ctrl_val, first_pass):
+        """One iteration of Algorithm 1.
+
+        RACE-FREE: one parallel iteration = one BYTE of the bitset
+        (8 states). The byte is built in a private variable and written
+        ONCE, so no two threads ever write the same byte. W is only read.
+        ctrl[k] is written by the single thread that owns state k.
+        `removed` is a scalar reduction.
+        """
         total = 10 ** N
+        nbytes = (total + 7) >> 3
         removed = 0
-        for k in prange(total):
-            if _bs_get_nb(W, k) == 0:
-                continue
-            found = False
-            # 1) u=0.3 partout
-            if _succ_in_W_nb(k, ctrl_val, N, tab, W, first_pass):
-                ctrl[k] = ctrl_val
-                W_new[k >> 3] |= np.uint8(1 << (k & 7))
-                found = True
-            else:
-                # 2) une pièce à la fois
-                for i in range(N):
-                    if found:
-                        break
-                    for v in (0, 2):
-                        c = ctrl_val + (v - 1) * POW3[i]
-                        if _succ_in_W_nb(k, c, N, tab, W, first_pass):
-                            ctrl[k] = c
-                            W_new[k >> 3] |= np.uint8(1 << (k & 7))
-                            found = True
-                            break
-                # 3) fallback exhaustif
-                if not found:
-                    for c in range(3 ** N):
-                        if c == ctrl_val:
-                            continue
-                        if _succ_in_W_nb(k, c, N, tab, W, first_pass):
-                            ctrl[k] = c
-                            W_new[k >> 3] |= np.uint8(1 << (k & 7))
-                            found = True
-                            break
-            if not found:
-                removed += 1
+        for b in prange(nbytes):
+            lo = np.empty(N, dtype=np.int64)
+            hi = np.empty(N, dtype=np.int64)
+            idx = np.empty(N, dtype=np.int64)
+            byte = 0
+            for bit in range(8):
+                k = b * 8 + bit
+                if k >= total:
+                    break
+                if ((W[b] >> bit) & 1) == 0:
+                    continue
+                c = _find_cmd(k, N, tab, W, ctrl_val, first_pass, lo, hi, idx)
+                if c >= 0:
+                    byte |= 1 << bit
+                    ctrl[k] = c
+                else:
+                    removed += 1
+            W_new[b] = np.uint8(byte)
         return removed
 
 
-def synthesize_numba(N):
-    """Version Numba (N ≥ 4)."""
+def synthesize_numba(N, W_init=None):
+    """Numba version. Returns (W, ctrl or None, iterations)."""
     tab = _get_table()
-    W = bs_all_ones(N)
-    W_new = np.zeros_like(W)
-    ctrl = np.zeros(10**N, dtype=np.uint16)
     ctrl_val = ctrl_const(N)
 
-    first_pass = True
+    # Fast path: constant controller valid everywhere -> no ctrl array.
+    if W_init is None:
+        dummy = np.zeros(1, dtype=np.uint8)
+        if _const_check_nb(N, tab, ctrl_val, dummy) == 0:
+            return bs_all_ones(N), None, 1
+
+    W = bs_all_ones(N) if W_init is None else W_init.copy()
+    first_pass = W_init is None
+    W_new = np.zeros_like(W)
+    ctrl = np.zeros(10**N, dtype=np.uint32)
+
     it = 0
     while True:
         it += 1
@@ -298,96 +390,157 @@ def synthesize_numba(N):
 
 
 # ---------------------------------------------------------------------------
-# Interface publique
+# Public interface
 # ---------------------------------------------------------------------------
-def synthesize(N):
+def synthesize(N, W_init=None):
     """
-    Algorithme 1 (article S7467, section 2.1) — synthèse du plus grand
-    ensemble sûr W et d'un contrôleur statique.
+    Algorithm 1 (article S7467, section 2.1) - largest safe set W and a
+    static controller.
+
+    W_init : optional bitset of the initial candidate set. Default is
+             S = [0,9]^N (the real problem). A smaller set gives harder
+             instances used for testing.
 
     Returns
     -------
-    W : np.uint8 bitset, taille ceil(10**N / 8)
-    ctrl : np.uint16 de taille 10**N, ou None si u=0.3 partout
+    W : np.uint8 bitset, ceil(10**N / 8) bytes
+    ctrl : np.uint32 array of size 10**N, or None if u=0.3 everywhere
     nb_iterations : int
     """
     if _HAS_NUMBA and N >= 4:
-        return synthesize_numba(N)
-    return synthesize_py(N)
+        return synthesize_numba(N, W_init)
+    return synthesize_py(N, W_init)
 
 
 def ctrl_of(ctrl, k, N):
-    """Concrétisation (article S7467, section 1.2, équation 7).
-    Retourne la commande (base 3) pour l'état k."""
+    """Concretisation (article S7467, section 1.2, equation 7).
+    Returns the base-3 command for state k."""
     return ctrl_const(N) if ctrl is None else int(ctrl[k])
 
 
 # ---------------------------------------------------------------------------
-# Tests et validation
+# Tests
 # ---------------------------------------------------------------------------
 def _test_first_pass_N3():
-    """Test imposé par le PDF : N=3 → 100 % gagnant, 1 itération."""
+    """Test required by the PDF: N=3 -> 100 % winning, 1 iteration."""
     W, ctrl, it = synthesize(3)
     n = bs_count(W, 3)
-    assert n == 1000, f"N=3 : attendu 1000, obtenu {n}"
-    assert it == 1, f"N=3 : attendu 1 itération, obtenu {it}"
-    assert ctrl is None, "N=3 : contrôleur devrait être constant"
-    print(f"  N=3 : 100 % gagnant, point fixe à l'itération 1 — OK")
+    assert n == 1000, f"N=3: expected 1000, got {n}"
+    assert it == 1, f"N=3: expected 1 iteration, got {it}"
+    assert ctrl is None, "N=3: controller should be constant"
+    print("  N=3: 100 % winning, fixed point at iteration 1 - OK")
 
 
 def _verify_against_oracle(N):
-    """Comparaison avec l'oracle corrigé (N=3,4,5)."""
+    """Comparison with the corrected oracle (N = 3, 4, 5)."""
     from oracle_fixed import oracle_W, is_safe
 
     t0 = time.perf_counter()
     W_syn, ctrl_syn, it = synthesize(N)
     t_syn = time.perf_counter() - t0
 
-    W_or, _ctrl_or, _it_or = oracle_W(N)
-
+    W_or, _c, _i = oracle_W(N)
     W_syn_set = {k for k in range(10**N) if bs_get(W_syn, k)}
-    W_or_int = set()
-    for s in W_or:
-        v = 0
-        for i, ki in enumerate(s):
-            v += ki * POW10[i]
-        W_or_int.add(v)
+    W_or_int = {sum(ki * 10**i for i, ki in enumerate(s)) for s in W_or}
+    assert W_syn_set == W_or_int, f"N={N}: different W"
 
-    assert W_syn_set == W_or_int, (
-        f"N={N} : W différents (synth {len(W_syn_set)} vs oracle {len(W_or_int)})"
-    )
-
-    # Vérifie que le contrôleur est sûr (Théorème 1)
     for k in W_syn_set:
         c = ctrl_of(ctrl_syn, k, N)
-        kk, cc = k, c
-        state, cmd = [], []
+        kk, cc, state, cmd = k, c, [], []
         for _ in range(N):
             state.append(kk % 10); kk //= 10
         for _ in range(N):
             cmd.append(cc % 3); cc //= 3
-        assert is_safe(tuple(state), tuple(cmd), W_or), (
-            f"N={N} : commande non sûre pour {tuple(state)} : {tuple(cmd)}"
-        )
+        assert is_safe(tuple(state), tuple(cmd), W_or), (N, state, cmd)
 
-    print(f"  N={N} : OK  |W|={len(W_syn_set)}  itérations={it}  "
-          f"T_synth={t_syn:.3f}s  ctrl="
-          f"{'constant' if ctrl_syn is None else 'table'}")
+    print(f"  N={N}: OK  |W|={len(W_syn_set)}  it={it}  T={t_syn:.3f}s  "
+          f"ctrl={'constant' if ctrl_syn is None else 'table'}")
+
+
+def _reference_W(N, init_states):
+    """Independent brute-force Algorithm 1 on Python sets (no bitset, no
+    numba, no early exit tricks). Used to check the harder instances."""
+    import itertools
+    tab = _get_table()
+    lo = np.zeros(N, dtype=np.int64)
+    hi = np.zeros(N, dtype=np.int64)
+    W = set(init_states)
+    it = 0
+    while True:
+        it += 1
+        keep = set()
+        for k in W:
+            for c in range(3**N):
+                if not successors_box(k, c, N, tab, lo, hi):
+                    continue
+                ranges = [range(int(lo[i]), int(hi[i]) + 1) for i in range(N)]
+                if all(sum(d * 10**i for i, d in enumerate(cell)) in W
+                       for cell in itertools.product(*ranges)):
+                    keep.add(k)
+                    break
+        if keep == W:
+            return W, it
+        W = keep
+
+
+def _test_hard_variant(N, name, init):
+    """Non-trivial initial safe set (NOT the full grid, and not a box:
+    boxes are either fully invariant or empty for this model). The
+    constant controller is no longer enough and several iterations are
+    needed. Compares the pure-Python version, the Numba version and an
+    independent reference; with Numba, also runs the parallel pass
+    repeatedly with different thread counts (a race would show up as
+    different W between runs)."""
+    init = set(init)
+    W0 = bs_from_states(init, N)
+    ref, it_ref = _reference_W(N, init)
+
+    def as_set(W):
+        return {k for k in range(10**N) if bs_get(W, k)}
+
+    Wp, _cp, it_p = synthesize_py(N, W0)
+    assert as_set(Wp) == ref and it_p == it_ref, "python != reference"
+
+    assert 0 < len(ref) and (len(ref) < len(init) or it_ref > 1), "instance is trivial"
+    msg = f"  N={N} {name}: |W|={len(ref)}/{len(init)} it={it_ref} py OK"
+    if _HAS_NUMBA:
+        import numba
+        saved = numba.get_num_threads()
+        results = set()
+        for threads in sorted({1, 2, 3, 5, 7, saved}):
+            if threads > saved:
+                continue
+            numba.set_num_threads(threads)
+            for _ in range(5):
+                Wn, _cn, it_n = synthesize_numba(N, W0)
+                assert as_set(Wn) == ref and it_n == it_ref, f"numba != reference ({threads} threads)"
+                results.add(Wn.tobytes())
+        numba.set_num_threads(saved)
+        assert len(results) == 1, "non-deterministic result (race?)"
+        msg += " | numba OK, deterministic"
+    print(msg)
 
 
 if __name__ == "__main__":
-    print("--- Vérification de départ (PDF) : N=3 ---")
+    print("--- Initial check (PDF): N=3 ---")
     _test_first_pass_N3()
 
-    print("\n--- Validation contre l'oracle corrigé (N=3,4,5) ---")
+    print("\n--- Validation against the corrected oracle (N=3,4,5) ---")
     for N in (3, 4, 5):
         _verify_against_oracle(N)
 
-    print("\n--- Scalabilité (contrôleur constant attendu) ---")
+    print("\n--- Harder variants (several iterations, general path) ---")
+    for N in (3, 4):
+        dig = lambda k: [(k // 10**i) % 10 for i in range(N)]
+        _test_hard_variant(N, "room0<=cell5",
+                           (k for k in range(10**N) if dig(k)[0] <= 5))
+        _test_hard_variant(N, "k%7!=0",
+                           (k for k in range(10**N) if k % 7 != 0))
+
+    print("\n--- Scalability (constant controller expected) ---")
     for N in (6, 7, 8):
         t0 = time.perf_counter()
         W, ctrl, it = synthesize(N)
         dt = time.perf_counter() - t0
-        print(f"  N={N} : |W|={bs_count(W, N)}/{10**N}  itérations={it}  "
-              f"T_ctrl={dt:.3f}s  ctrl="
-              f"{'constant' if ctrl is None else 'table'}")
+        print(f"  N={N}: |W|={bs_count(W, N)}/{10**N}  it={it}  T_ctrl={dt:.3f}s  "
+              f"ctrl={'constant' if ctrl is None else 'table'}")
