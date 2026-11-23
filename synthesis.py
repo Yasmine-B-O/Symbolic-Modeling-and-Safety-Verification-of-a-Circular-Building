@@ -1,27 +1,4 @@
 """
-synthesis.py — Tâche 3 : synthèse monolithique et construction du contrôleur.
-
-Références dans l'article S7467 :
-  - Section 2.1 : algorithme 1 (calcul du plus grand ensemble sûr W).
-  - Section 1.2 : contrôleur symbolique statique sigma = h(xi), et
-    concrétisation u = p(h(q(x))).
-  - Théorème 1 : si le contrôleur symbolique maintient xi dans W, alors
-    le contrôleur concrétisé maintient x dans l'union des cellules de W.
-
-La table locale (local_table.py) et successors_box (successors.py) sont
-déjà validés contre l'oracle (Tâche 2). On ne réimplémente donc RIEN du
-calcul de transition : on lit uniquement la table.
-
-Optimisations
-  (a) raccourci du premier passage : tant que W = S, "boîte ⊆ W" équivaut
-      à "boîte ⊆ [0,9]^N", c'est-à-dire au flag `safe` de la table.
-  (b) candidats par dimension : u=0.3 (c=1) essayé en premier partout.
-  (c) arrêt dès qu'une commande convient.
-  (d) double tampon, W décroissant → terminaison garantie.
-  (e) contrôleur constant détecté → non stocké.
-  (f) parallélisme Numba (prange) pour N >= 4.
-
-""""""
 synthesis.py - Task 3: monolithic synthesis and controller construction.
 
 References in article S7467:
@@ -48,8 +25,9 @@ Fixes compared with the previous version
   (4) Optional W_init: lets us run the SAME code on harder instances
       (smaller safe set) where several iterations are needed, so the
       general path is actually tested.
-  (5) Scratch buffers (lo, hi, idx) are allocated once per byte, not once
-      per candidate command.
+  (5) Scratch buffers (lo, hi, idx) are allocated ONCE PER CHUNK of 4096
+      bytes (32768 states), not once per candidate command and not once
+      per byte.
 """
 
 import time
@@ -90,15 +68,30 @@ def bs_all_ones(N):
     return W
 
 
+_POP8 = np.array([bin(i).count("1") for i in range(256)], dtype=np.uint8)
+_BLOCK = 1 << 24                       # 16 MB blocks: bounded temporary memory
+
+
 def bs_count(W, N):
-    """Number of 1 bits among the first 10**N."""
+    """Number of 1 bits among the first 10**N, counted block by block.
+    (np.unpackbits on the whole bitset needs 8x its size: 1 GB at N=9.)"""
     total = 10**N
     full = total >> 3
     rem = total & 7
-    c = int(np.unpackbits(W[:full]).sum()) if full else 0
+    c = 0
+    for s in range(0, full, _BLOCK):
+        c += int(_POP8[W[s:min(full, s + _BLOCK)]].sum(dtype=np.int64))
     if rem:
-        c += int(np.unpackbits(W[full:full + 1])[:rem].sum())
+        c += int(_POP8[int(W[full]) & ((1 << rem) - 1)])
     return c
+
+
+def _all_equal(arr, val):
+    """np.all(arr == val) without a full-size boolean temporary."""
+    for s in range(0, arr.size, _BLOCK):
+        if not (arr[s:s + _BLOCK] == val).all():
+            return False
+    return True
 
 
 def bs_from_states(states, N):
@@ -219,7 +212,7 @@ def synthesize_py(N, W_init=None):
         W, W_new = W_new, W
         first_pass = False
 
-    return W, (None if np.all(ctrl == ctrl_val) else ctrl), it
+    return W, (None if _all_equal(ctrl, ctrl_val) else ctrl), it
 
 
 # ---------------------------------------------------------------------------
@@ -307,69 +300,87 @@ if _HAS_NUMBA:
                     return c
         return -1
 
+    # Work is split into CHUNKS of whole bytes. Scratch buffers (lo, hi, idx)
+    # are created ONCE per chunk (not per byte, not per state, not per
+    # candidate command). Chunks are made of whole bytes, so two chunks never
+    # share a byte of the bitset: still race-free.
+    CHUNK_BYTES = 4096          # 32768 states per chunk: big enough to hide
+                                # the allocation cost, small enough to balance
+                                # the load between threads
+
     @njit(cache=True, nogil=True, boundscheck=False, parallel=True)
-    def _const_check_nb(N, tab, ctrl_val, dummyW):
+    def _const_check_nb(N, tab, ctrl_val, dummyW, chunk_bytes):
         """Number of states where the constant command is NOT safe
         (standard problem: W = S, so no bitset is needed)."""
         total = 10 ** N
         nbytes = (total + 7) >> 3
+        nchunks = (nbytes + chunk_bytes - 1) // chunk_bytes
         bad = 0
-        for b in prange(nbytes):
-            lo = np.empty(N, dtype=np.int64)
+        for ch in prange(nchunks):
+            lo = np.empty(N, dtype=np.int64)       # once per chunk
             hi = np.empty(N, dtype=np.int64)
             idx = np.empty(N, dtype=np.int64)
-            for bit in range(8):
-                k = b * 8 + bit
-                if k >= total:
-                    break
+            k0 = ch * chunk_bytes * 8
+            k1 = min(total, k0 + chunk_bytes * 8)
+            local_bad = 0
+            for k in range(k0, k1):
                 if not _succ_in_W_nb(k, ctrl_val, N, tab, dummyW, True, lo, hi, idx):
-                    bad += 1
+                    local_bad += 1
+            bad += local_bad
         return bad
 
     @njit(cache=True, nogil=True, boundscheck=False, parallel=True)
-    def _synth_pass_nb(W, W_new, ctrl, N, tab, ctrl_val, first_pass):
+    def _synth_pass_nb(W, W_new, ctrl, N, tab, ctrl_val, first_pass, chunk_bytes):
         """One iteration of Algorithm 1.
 
-        RACE-FREE: one parallel iteration = one BYTE of the bitset
-        (8 states). The byte is built in a private variable and written
-        ONCE, so no two threads ever write the same byte. W is only read.
-        ctrl[k] is written by the single thread that owns state k.
-        `removed` is a scalar reduction.
+        RACE-FREE: a parallel iteration owns a CHUNK of whole bytes of the
+        bitset. Inside the chunk, each byte (8 states) is built in a private
+        variable and written ONCE. W is only read. ctrl[k] is written by the
+        single thread that owns state k. `removed` is a scalar reduction.
         """
         total = 10 ** N
         nbytes = (total + 7) >> 3
+        nchunks = (nbytes + chunk_bytes - 1) // chunk_bytes
         removed = 0
-        for b in prange(nbytes):
-            lo = np.empty(N, dtype=np.int64)
+        for ch in prange(nchunks):
+            lo = np.empty(N, dtype=np.int64)       # once per chunk
             hi = np.empty(N, dtype=np.int64)
             idx = np.empty(N, dtype=np.int64)
-            byte = 0
-            for bit in range(8):
-                k = b * 8 + bit
-                if k >= total:
-                    break
-                if ((W[b] >> bit) & 1) == 0:
-                    continue
-                c = _find_cmd(k, N, tab, W, ctrl_val, first_pass, lo, hi, idx)
-                if c >= 0:
-                    byte |= 1 << bit
-                    
-                    ctrl[k] = c
-                else:
-                    removed += 1
-            W_new[b] = np.uint8(byte)
+            b0 = ch * chunk_bytes
+            b1 = min(nbytes, b0 + chunk_bytes)
+            local_removed = 0
+            for b in range(b0, b1):
+                byte = 0
+                for bit in range(8):
+                    k = b * 8 + bit
+                    if k >= total:
+                        break
+                    if ((W[b] >> bit) & 1) == 0:
+                        continue
+                    c = _find_cmd(k, N, tab, W, ctrl_val, first_pass, lo, hi, idx)
+                    if c >= 0:
+                        byte |= 1 << bit
+                        ctrl[k] = c
+                    else:
+                        local_removed += 1
+                W_new[b] = np.uint8(byte)
+            removed += local_removed
         return removed
 
 
-def synthesize_numba(N, W_init=None):
-    """Numba version. Returns (W, ctrl or None, iterations)."""
+def synthesize_numba(N, W_init=None, chunk_bytes=None):
+    """Numba version. Returns (W, ctrl or None, iterations).
+    chunk_bytes: bytes of the bitset per parallel chunk (tests use small
+    values to force many chunks even for small N)."""
+    if chunk_bytes is None:
+        chunk_bytes = CHUNK_BYTES
     tab = _get_table()
     ctrl_val = ctrl_const(N)
 
     # Fast path: constant controller valid everywhere -> no ctrl array.
     if W_init is None:
         dummy = np.zeros(1, dtype=np.uint8)
-        if _const_check_nb(N, tab, ctrl_val, dummy) == 0:
+        if _const_check_nb(N, tab, ctrl_val, dummy, chunk_bytes) == 0:
             return bs_all_ones(N), None, 1
 
     W = bs_all_ones(N) if W_init is None else W_init.copy()
@@ -381,13 +392,13 @@ def synthesize_numba(N, W_init=None):
     while True:
         it += 1
         W_new[:] = 0
-        removed = _synth_pass_nb(W, W_new, ctrl, N, tab, ctrl_val, first_pass)
+        removed = _synth_pass_nb(W, W_new, ctrl, N, tab, ctrl_val, first_pass, chunk_bytes)
         if removed == 0:
             break
         W, W_new = W_new, W
         first_pass = False
 
-    return W, (None if np.all(ctrl == ctrl_val) else ctrl), it
+    return W, (None if _all_equal(ctrl, ctrl_val) else ctrl), it
 
 
 # ---------------------------------------------------------------------------
@@ -422,6 +433,14 @@ def ctrl_of(ctrl, k, N):
 # ---------------------------------------------------------------------------
 # Tests
 # ---------------------------------------------------------------------------
+def _test_first_pass_N3():
+    """Test required by the PDF: N=3 -> 100 % winning, 1 iteration."""
+    W, ctrl, it = synthesize(3)
+    n = bs_count(W, 3)
+    assert n == 1000, f"N=3: expected 1000, got {n}"
+    assert it == 1, f"N=3: expected 1 iteration, got {it}"
+    assert ctrl is None, "N=3: controller should be constant"
+    print("  N=3: 100 % winning, fixed point at iteration 1 - OK")
 
 
 def _verify_against_oracle(N):
@@ -476,7 +495,44 @@ def _reference_W(N, init_states):
         W = keep
 
 
+def _test_hard_variant(N, name, init):
+    """Non-trivial initial safe set (NOT the full grid, and not a box:
+    boxes are either fully invariant or empty for this model). The
+    constant controller is no longer enough and several iterations are
+    needed. Compares the pure-Python version, the Numba version and an
+    independent reference; with Numba, also runs the parallel pass
+    repeatedly with different thread counts (a race would show up as
+    different W between runs)."""
+    init = set(init)
+    W0 = bs_from_states(init, N)
+    ref, it_ref = _reference_W(N, init)
 
+    def as_set(W):
+        return {k for k in range(10**N) if bs_get(W, k)}
+
+    Wp, _cp, it_p = synthesize_py(N, W0)
+    assert as_set(Wp) == ref and it_p == it_ref, "python != reference"
+
+    assert 0 < len(ref) and (len(ref) < len(init) or it_ref > 1), "instance is trivial"
+    msg = f"  N={N} {name}: |W|={len(ref)}/{len(init)} it={it_ref} py OK"
+    if _HAS_NUMBA:
+        import numba
+        saved = numba.get_num_threads()
+        results = set()
+        for threads in sorted({1, 2, 3, 5, 7, saved}):
+            if threads > saved:
+                continue
+            numba.set_num_threads(threads)
+            for chunk in (1, 3, 37, 4096):          # many small chunks .. one chunk
+                for _ in range(3):
+                    Wn, _cn, it_n = synthesize_numba(N, W0, chunk)
+                    assert as_set(Wn) == ref and it_n == it_ref, \
+                        f"numba != reference ({threads} threads, chunk={chunk})"
+                    results.add(Wn.tobytes())
+        numba.set_num_threads(saved)
+        assert len(results) == 1, "non-deterministic result (race?)"
+        msg += " | numba OK, deterministic"
+    print(msg)
 
 
 if __name__ == "__main__":
