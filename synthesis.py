@@ -535,6 +535,177 @@ def _test_hard_variant(N, name, init):
     print(msg)
 
 
+
+# =========================================================
+# COMPOSITIONAL SYNTHESIS
+# =========================================================
+
+def _composed_box_in_W(model, k, c, N, tab, W, lo, hi):
+    """
+    Check whether every state in the composed successor
+    box belongs to the current winning candidate W.
+    """
+
+    if not model.successors_box(k, c, lo, hi):
+        return False
+
+    # Enumerate the Cartesian product of successor cells.
+    idx = lo.copy()
+
+    while True:
+
+        # Encode the current successor state.
+        successor = 0
+        power = 1
+
+        for i in range(N):
+            successor += int(idx[i]) * power
+            power *= 10
+
+        if not bs_get(W, successor):
+            return False
+
+        # Increment the multidimensional index.
+        j = 0
+
+        while j < N:
+            idx[j] += 1
+
+            if idx[j] <= hi[j]:
+                break
+
+            idx[j] = lo[j]
+            j += 1
+
+        if j == N:
+            return True
+
+
+def synthesize_on_model(model, W_init=None):
+    """
+    Global safety-game synthesis using a supplied model.
+
+    This is the reference Python implementation for the
+    compositional abstraction.
+
+    Returns:
+        W: winning set as a bitset
+        ctrl: controller array, or None if constant
+        iterations: number of fixed-point iterations
+    """
+
+    N = model.N
+    total = 10 ** N
+
+    tab = model.tab
+    ctrl_val = ctrl_const(N)
+
+    if W_init is None:
+        W = bs_all_ones(N)
+        first_pass = True
+    else:
+        if len(W_init) != bitset_size(N):
+            raise ValueError("Invalid W_init bitset size")
+
+        W = W_init.copy()
+        first_pass = False
+
+    W_new = np.zeros_like(W)
+
+    # uint32 is sufficient for command encodings up to N=20.
+    # Use uint64 beyond that, although state-space memory
+    # becomes impractical much earlier.
+    ctrl_dtype = np.uint32 if 3 ** N <= 2**32 else np.uint64
+    ctrl = np.zeros(total, dtype=ctrl_dtype)
+
+    lo = np.zeros(N, dtype=np.int64)
+    hi = np.zeros(N, dtype=np.int64)
+
+    iterations = 0
+
+    while True:
+
+        iterations += 1
+        W_new[:] = 0
+
+        removed = 0
+
+        for k in range(total):
+
+            if not bs_get(W, k):
+                continue
+
+            found = False
+
+            # Try the same prioritized control candidates
+            # as the original monolithic implementation.
+            for c in _candidates_py(N, ctrl_val):
+
+                if _composed_box_in_W(
+                    model, k, c, N, tab,
+                    W, lo, hi
+                ):
+                    bs_set(W_new, k)
+                    ctrl[k] = c
+                    found = True
+                    break
+
+            if not found:
+                removed += 1
+
+        # Fixed point reached.
+        if removed == 0:
+            return (
+                W_new,
+                None if _all_equal(ctrl, ctrl_val) else ctrl,
+                iterations
+            )
+
+        W = W_new.copy()
+        first_pass = False
+
+
+def synthesize_compositional(
+    N,
+    block_size=2,
+    epsilon=0.0,
+    W_init=None
+):
+    """
+    Complete Method 1 pipeline:
+
+        1. Partition the system.
+        2. Build local abstractions.
+        3. Compose them.
+        4. Synthesize a global controller.
+
+    Returns:
+        W, ctrl, iterations, model
+    """
+
+    from compositional import build_compositional_model
+
+    blocks, local_models, model = build_compositional_model(
+        N=N,
+        block_size=block_size,
+        epsilon=epsilon
+    )
+
+    W, ctrl, iterations = synthesize_on_model(
+        model,
+        W_init=W_init
+    )
+
+    print("Compositional synthesis completed.")
+    print("Number of blocks:", len(blocks))
+    print("Block size:", block_size)
+    print("Winning states:", bs_count(W, N))
+    print("Iterations:", iterations)
+
+    return W, ctrl, iterations, model
+
+
+
 if __name__ == "__main__":
     print("--- Initial check (PDF): N=3 ---")
     _test_first_pass_N3()
