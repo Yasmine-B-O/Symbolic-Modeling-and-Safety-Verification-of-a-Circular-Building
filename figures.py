@@ -4,10 +4,14 @@ import numpy as np
 import matplotlib.pyplot as plt
 import matplotlib.patches as patches
 
+IGNORE_COLS = {"machine", "cores", "date", "time"}
 
-def load_results(csv_path):
+
+def load_results(csv_path="results.csv"):
     df = pd.read_csv(csv_path)
     df.columns = [c.strip() for c in df.columns]
+    keep_cols = [c for c in df.columns if c.lower() not in IGNORE_COLS]
+    df = df[keep_cols].copy()
 
     for col in ["N", "T_abs", "T_ctrl", "T_total", "T_jit", "peak_mem_MB", "peak_rss_total_MB", "pct_controllable"]:
         if col in df.columns:
@@ -27,18 +31,12 @@ def generate_figures(csv_path="results.csv", output_dir="figures"):
     os.makedirs(output_dir, exist_ok=True)
     df = load_results(csv_path)
 
-    agg = (
-        df.groupby(["method", "N"], as_index=False)
-        .agg({
-            "T_abs": "median",
-            "T_ctrl": "median",
-            "T_total": "median",
-            "peak_mem_MB": "median",
-            "peak_rss_total_MB": "median" if "peak_rss_total_MB" in df.columns else "median",
-            "pct_controllable": "median",
-        })
-        .sort_values(["method", "N"])
-    )
+    agg_dict = {}
+    for col in ["T_abs", "T_ctrl", "T_total", "T_jit", "peak_mem_MB", "peak_rss_total_MB", "pct_controllable"]:
+        if col in df.columns:
+            agg_dict[col] = "median"
+
+    agg = df.groupby(["method", "N"], as_index=False).agg(agg_dict).sort_values(["method", "N"])
 
     plt.rcParams.update({
         "font.size": 10.5,
@@ -52,7 +50,8 @@ def generate_figures(csv_path="results.csv", output_dir="figures"):
     })
 
     # 1. Symbolic states (10^N) and inputs (3^N) vs N (capped at N<=12 to avoid float64 overflow)
-    n_cap = min(max(8, int(agg["N"][agg["N"] <= 12].max())) if (agg["N"] <= 12).any() else 8, 12)
+    small_ns = agg.loc[agg["N"] <= 12, "N"]
+    n_cap = min(max(8, int(small_ns.max())) if not small_ns.empty else 8, 12)
     n_vals = np.arange(3, n_cap + 1)
 
     fig, ax = plt.subplots()
@@ -67,27 +66,31 @@ def generate_figures(csv_path="results.csv", output_dir="figures"):
     plt.savefig(os.path.join(output_dir, "fig1_states_inputs_vs_N.png"), dpi=300)
     plt.close()
 
-    # Categorical x positions so N=3..1000 have clean, non-overlapping labels
     all_ns = sorted(agg["N"].unique())
     n_to_pos = {n: i for i, n in enumerate(all_ns)}
+    method_order = ["monolithic", "streaming", "certificate", "maximal_product", "maximal_explicit", "assume_guarantee"]
+    present_methods = method_order + [m for m in sorted(agg["method"].unique()) if m not in method_order]
+
     styles = {
         "monolithic": ("o-", "#1f77b4"),
         "streaming": ("s--", "#2ca02c"),
         "certificate": ("D-.", "#009e73"),
         "maximal_product": ("^:", "#d55e00"),
         "maximal_explicit": ("v-", "#cc79a7"),
-        "oracle": ("P:", "#d62728"),
+        "assume_guarantee": ("P--", "#6a3d9a"),
     }
 
-    # 2. Total Execution Time (T_abs + T_ctrl) vs N
+    # 2. Total Execution Time vs N
     fig, ax = plt.subplots()
-    for method, sub in agg.groupby("method"):
-        sub = sub.sort_values("N")
+    for method in present_methods:
+        sub = agg[agg["method"] == method].sort_values("N")
+        if sub.empty:
+            continue
         mk, col = styles.get(method, ("o-", None))
         xs = [n_to_pos[n] for n in sub["N"]]
         ys = np.clip(sub["T_total"].values, 1e-6, None)
         ax.semilogy(xs, ys, mk, color=col, lw=2, markersize=6.5, label=method)
-    ax.set_title("Total Execution Time (T_abs + T_ctrl) vs. N")
+    ax.set_title("Total Execution Time vs. N")
     ax.set_xlabel("Number of Rooms (N)")
     ax.set_ylabel("Total Time in Seconds (Log Scale)")
     ax.set_xticks(range(len(all_ns)))
@@ -97,17 +100,22 @@ def generate_figures(csv_path="results.csv", output_dir="figures"):
     plt.savefig(os.path.join(output_dir, "fig2_time_vs_N.png"), dpi=300)
     plt.close()
 
-    # 3. Memory vs N (prefer peak_rss_total_MB if present and > 0; fallback to positive peak_mem_MB)
-    mem_col = "peak_rss_total_MB" if "peak_rss_total_MB" in agg.columns and (agg["peak_rss_total_MB"] > 0).any() else "peak_mem_MB"
+    # 3. Memory vs N (peak_rss_total_MB when available & > 0, else peak_mem_MB)
+    use_rss = "peak_rss_total_MB" in agg.columns and (agg["peak_rss_total_MB"] > 0).any()
+    mem_col = "peak_rss_total_MB" if use_rss else "peak_mem_MB"
+    mem_label = "Peak RSS Total Memory (MB)" if use_rss else "Peak Memory (MB)"
+
     fig, ax = plt.subplots()
-    for method, sub in agg.groupby("method"):
-        sub = sub.sort_values("N")
+    for method in present_methods:
+        sub = agg[agg["method"] == method].sort_values("N")
+        if sub.empty or mem_col not in sub.columns:
+            continue
         mk, col = styles.get(method, ("o-", None))
         xs = [n_to_pos[n] for n in sub["N"]]
         ax.plot(xs, sub[mem_col].values, mk, color=col, lw=2, markersize=6.5, label=method)
-    ax.set_title(f"Memory ({mem_col}) vs. N")
+    ax.set_title(f"{mem_label} vs. N")
     ax.set_xlabel("Number of Rooms (N)")
-    ax.set_ylabel("Memory (MB)")
+    ax.set_ylabel(mem_label)
     ax.set_xticks(range(len(all_ns)))
     ax.set_xticklabels([str(n) for n in all_ns])
     ax.legend()
@@ -115,23 +123,24 @@ def generate_figures(csv_path="results.csv", output_dir="figures"):
     plt.savefig(os.path.join(output_dir, "fig3_memory_vs_N.png"), dpi=300)
     plt.close()
 
-    # 4. Controllable percentage vs N
-    sub_pct = agg.drop_duplicates(subset=["N"]).sort_values("N")
-    xs_pct = np.arange(len(sub_pct))
-    fig, ax = plt.subplots()
-    ax.bar(xs_pct, sub_pct["pct_controllable"].values, color="#2b5c8f", width=0.55, edgecolor="black")
-    ax.set_ylim(0, 115)
-    ax.set_xticks(xs_pct)
-    ax.set_xticklabels([str(n) for n in sub_pct["N"]])
-    for x_i, val in zip(xs_pct, sub_pct["pct_controllable"].values):
-        ax.text(x_i, val + 2.5, f"{val:.0f}%", ha="center", fontweight="bold")
-    ax.set_title("Percentage of Controllable States vs. N")
-    ax.set_xlabel("Number of Rooms (N)")
-    ax.set_ylabel("Controllable States (%)")
-    ax.grid(axis="x", visible=False)
-    plt.tight_layout()
-    plt.savefig(os.path.join(output_dir, "fig4_pct_controllable.png"), dpi=300)
-    plt.close()
+    # 4. Percentage Controllable vs N
+    if "pct_controllable" in agg.columns:
+        sub_pct = agg.drop_duplicates(subset=["N"]).sort_values("N")
+        xs_pct = np.arange(len(sub_pct))
+        fig, ax = plt.subplots()
+        ax.bar(xs_pct, sub_pct["pct_controllable"].values, color="#2b5c8f", width=0.55, edgecolor="black")
+        ax.set_ylim(0, 115)
+        ax.set_xticks(xs_pct)
+        ax.set_xticklabels([str(n) for n in sub_pct["N"]])
+        for x_i, val in zip(xs_pct, sub_pct["pct_controllable"].values):
+            ax.text(x_i, val + 2.5, f"{val:.0f}%", ha="center", fontweight="bold")
+        ax.set_title("Percentage of Controllable States vs. N")
+        ax.set_xlabel("Number of Rooms (N)")
+        ax.set_ylabel("Controllable States (%)")
+        ax.grid(axis="x", visible=False)
+        plt.tight_layout()
+        plt.savefig(os.path.join(output_dir, "fig4_pct_controllable.png"), dpi=300)
+        plt.close()
 
     # 5. Ring topology schematic
     fig, ax = plt.subplots(figsize=(7.5, 7.5))
@@ -143,7 +152,7 @@ def generate_figures(csv_path="results.csv", output_dir="figures"):
     n_ring = 6
     angles = np.linspace(np.pi / 2, np.pi / 2 - 2 * np.pi, n_ring, endpoint=False)
     coords = [(1.10 * np.cos(a), 1.10 * np.sin(a)) for a in angles]
-    labels = ["$T_1$", "$T_2$", "$T_3$", "$\\dots$", "$T_{N-1}$", "$T_N$"]
+    labels = ["$T_1$", "$T_2$", "$T_3$", r"$\dots$", "$T_{N-1}$", "$T_N$"]
 
     env_rect = patches.FancyBboxPatch(
         (-1.75, -1.65),
@@ -159,7 +168,7 @@ def generate_figures(csv_path="results.csv", output_dir="figures"):
     ax.text(
         0,
         1.50,
-        "Outside Environment: $T_e = -1^\\circ\\mathrm{C}$ (coupling $\\beta = 0.045$)",
+        r"Outside Environment: $T_e = -1^\circ\mathrm{C}$ (coupling $\beta = 0.045$)",
         ha="center",
         va="center",
         fontsize=11,
@@ -184,14 +193,14 @@ def generate_figures(csv_path="results.csv", output_dir="figures"):
             ax.text(
                 (x1 + x2) / 2 + 0.16,
                 (y1 + y2) / 2 + 0.12,
-                "$\\alpha = 0.45$",
+                r"$\alpha = 0.45$",
                 fontsize=11,
                 fontweight="bold",
                 color="#c0392b",
             )
 
     for (x, y), lbl in zip(coords, labels):
-        if lbl == "$\\dots$":
+        if lbl == r"$\dots$":
             ax.text(x, y, lbl, ha="center", va="center", fontsize=18, fontweight="bold", color="#2c3e50")
         else:
             box = patches.FancyBboxPatch(
