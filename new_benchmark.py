@@ -30,7 +30,7 @@ FULL = {
     "maximal_product": [3, 4, 5, 6, 8, 10, 20, 50],
     "maximal_explicit": [3, 4, 5, 6],
     # assume-guarantee compositional synthesis (scales without a 10^N bitset)
-    "assume_guarantee": [3, 5, 10, 50, 200],
+    "assume_guarantee": [3, 5, 10, 50],
     # exact global synthesis on the composed model (explicit 10^N bitset)
     "compositional_global": [3, 4, 5],
 }

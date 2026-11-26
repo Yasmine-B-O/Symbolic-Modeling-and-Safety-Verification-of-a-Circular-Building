@@ -512,23 +512,10 @@ def synthesize_assume_guarantee(
     epsilon=0.0,
     allowed_coords=None,
 ):
-    """
-    Assume-guarantee local-controller synthesis over blocks.
-
-    Instead of building a global 10^N bitset, each block B synthesizes a
-    local safe set and local controller over its own dimensions and boundary
-    interfaces, assuming neighboring coordinates stay within their currently
-    guaranteed safe sets.
-
-    allowed_coords: optional dict {coord_idx: set_of_allowed_digits_in_0_to_9}
-        to specify per-coordinate initial constraints (e.g., {0: {0,1,2,3,4,5}}).
-
-    Returns:
-        AssumeGuaranteeResult
-    """
+    """Local per-block assume-guarantee synthesis over local states + interfaces."""
     from compositional import build_compositional_model
 
-    blocks, local_models, model = build_compositional_model(
+    _blocks, local_models, model = build_compositional_model(
         N=N,
         block_size=block_size,
         epsilon=epsilon,
@@ -539,7 +526,6 @@ def synthesize_assume_guarantee(
     if len(owner) != N or set(owner.keys()) != set(range(N)):
         raise ValueError("Local models must partition 0..N-1 exactly once")
 
-    # Initialize per-coordinate allowed values in [0..9]
     coord_allowed = {}
     for i in range(N):
         if allowed_coords is not None and i in allowed_coords:
@@ -550,12 +536,18 @@ def synthesize_assume_guarantee(
         else:
             coord_allowed[i] = set(range(ND))
 
-    # Initialize per-block local safe state sets from Cartesian product of coord_allowed
     block_safe_sets = []
+    block_candidates = []
+    block_neighbors = []
+
     for lm in local_models:
         dims = lm["dimensions"]
+        m = len(dims)
         local_dom = [sorted(coord_allowed[d]) for d in dims]
         block_safe_sets.append(set(itertools.product(*local_dom)))
+        block_candidates.append(list(_local_candidates(m)))
+        # For each coordinate i in block, store (prev_i, next_i) once
+        block_neighbors.append([((i - 1) % N, (i + 1) % N) for i in dims])
 
     block_ctrls = [{} for _ in local_models]
     iterations = 0
@@ -564,8 +556,7 @@ def synthesize_assume_guarantee(
         iterations += 1
         changed = False
 
-        # Recompute guaranteed values per coordinate from current block_safe_sets
-        guaranteed_vals = {i: set() for i in range(N)}
+        guaranteed_vals = [set() for _ in range(N)]
         for b_idx, lm in enumerate(local_models):
             dims = lm["dimensions"]
             for st in block_safe_sets[b_idx]:
@@ -579,16 +570,15 @@ def synthesize_assume_guarantee(
             dims = lm["dimensions"]
             m = len(dims)
             ifaces = lm["interfaces"]
+            neighbors = block_neighbors[b_idx]
+            candidates = block_candidates[b_idx]
 
-            # Neighboring coordinates that affect transitions of dimensions in `dims`
             ext_coords = tuple(sorted(set(ifaces) - set(dims)))
             ext_domains = [sorted(guaranteed_vals[c]) for c in ext_coords]
 
             new_safe = set()
             new_ctrl = {}
 
-            # If any external boundary variable has no guaranteed values left,
-            # no assumption can be satisfied safely.
             if any(len(dom) == 0 for dom in ext_domains):
                 next_safe_sets.append(new_safe)
                 next_ctrls.append(new_ctrl)
@@ -596,44 +586,42 @@ def synthesize_assume_guarantee(
                     changed = True
                 continue
 
+            ext_combos = list(itertools.product(*ext_domains))
+            # Precompute flat lookup table of size N for fast array/list indexing
+            base_lookup = [0] * N
+
             for local_st in block_safe_sets[b_idx]:
-                local_state_map = {dims[pos]: local_st[pos] for pos in range(m)}
+                for pos in range(m):
+                    base_lookup[dims[pos]] = local_st[pos]
 
                 chosen_cmd = None
-                for cmd in _local_candidates(m):
-                    cmd_map = {dims[pos]: cmd[pos] for pos in range(m)}
+                for cmd in candidates:
                     all_ext_ok = True
 
-                    for ext_vals in itertools.product(*ext_domains):
-                        state_lookup = dict(local_state_map)
+                    for ext_vals in ext_combos:
+                        lookup = base_lookup.copy()
                         for idx_e, c_dim in enumerate(ext_coords):
-                            state_lookup[c_dim] = ext_vals[idx_e]
+                            lookup[c_dim] = ext_vals[idx_e]
 
-                        # Check every coordinate i in this block under assumption ext_vals
-                        for i in dims:
-                            prev_i = (i - 1) % N
-                            next_i = (i + 1) % N
-
-                            k_prev = state_lookup[prev_i]
-                            k_cur = state_lookup[i]
-                            k_next = state_lookup[next_i]
-                            u = cmd_map[i]
+                        for pos in range(m):
+                            i = dims[pos]
+                            prev_i, next_i = neighbors[pos]
+                            k_prev = lookup[prev_i]
+                            k_cur = lookup[i]
+                            k_next = lookup[next_i]
+                            u = cmd[pos]
 
                             t = (((k_prev * ND + k_cur) * ND + k_next) * NU + u) * 2
                             lo_i = int(tab[t])
                             hi_i = int(tab[t + 1])
 
-                            # Must stay inside [0, 9] and inside guaranteed sets
                             if lo_i < 0 or hi_i >= ND:
                                 all_ext_ok = False
                                 break
 
-                            target_set = (
-                                next_safe_sets[b_idx] if False
-                                else guaranteed_vals[i]
-                            )
+                            g_set = guaranteed_vals[i]
                             for v in range(lo_i, hi_i + 1):
-                                if v not in target_set:
+                                if v not in g_set:
                                     all_ext_ok = False
                                     break
                             if not all_ext_ok:
@@ -686,7 +674,6 @@ def synthesize_assume_guarantee(
         model=model,
         guaranteed_coord_sets=final_guaranteed,
     )
-
 
 def local_ctrl_of(ag_result, k):
     """
