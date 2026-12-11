@@ -773,7 +773,7 @@ def synthesize_compositional(
 
 
 if __name__ == "__main__":
-    print("--- Initial check (PDF): N=3 ---")
+    print("--- Initial check : N=3 ---")
     W3, ctrl3, it3 = synthesize(3)
     assert bs_count(W3, 3) == 1000 and it3 == 1 and ctrl3 is None
     print("  N=3: 100 % winning, fixed point at iteration 1 - OK")
